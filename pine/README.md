@@ -1,7 +1,18 @@
 # Moneyline 4-Step Entry – TradingView-indikatorer (Pine Script v6)
 
-Återskapande av indikatorpaketet från skärmbilderna (NQ1!, 1-min). Pine kan bara rita i
-en panel per skript, så paketet består av tre skript:
+Återskapande av indikatorpaketet från skärmbilderna (NQ1!, 1-min).
+
+## ⭐ Allt-i-ett: `moneyline_all_in_one.pine`
+Ett enda skript som ritar allt. Pris-delarna (Moneyline, zoner, kanal, signaler, SL/TP,
+checklista) läggs i huvudgrafen med `force_overlay`, och Reversal (CCI-candles) +
+Momentum-histogram ritas **staplade i en gemensam panel** under grafen
+(Reversal överst runt 0, Momentum under runt −350, normaliserat till ±100).
+Du kan stänga av endera i inställningarna under "Nedre panel" – den som visas centreras då på 0.
+
+> TradingView låter inte ett skript skapa *två* separata paneler, därför delar de på en.
+
+## Separata skript (alternativ)
+Vill du ha tre separata paneler som i bilden, använd i stället dessa tre:
 
 | Fil | Panel | Vad den visar |
 |---|---|---|

@@ -1,0 +1,401 @@
+//@version=6
+// ════════════════════════════════════════════════════════════════════
+//  Moneyline – 4-Step Entry  (ALLT-I-ETT)
+//
+//  Ett enda skript. Prisgrafen (via force_overlay):
+//    Moneyline, verifierade S/R-zoner, regressionskanal,
+//    Sell/Buy-signal med Entry / SL / TP1-TP3 och 4-stegs checklista.
+//  Egen panel under grafen (staplade):
+//    övre del  – Reversal: CCI-candles, signallinje, OB/OS-zon, ▼/▲
+//    nedre del – Momentum: histogram + utjämnad linje + squeeze-prickar
+//
+//  Steg 1  Verified Resistance / Support
+//  Steg 2  Moneyline Cross
+//  Steg 3  Negative / Positive Momentum
+//  Steg 4  Verified Reversal
+// ════════════════════════════════════════════════════════════════════
+indicator("Moneyline – 4-Step Entry (All-in-One)", shorttitle = "Moneyline AIO", overlay = false,
+     max_boxes_count = 100, max_lines_count = 400, max_labels_count = 400)
+
+// ─── Inputs ─────────────────────────────────────────────────────────
+grpML  = "Moneyline"
+mlLen  = input.int(10, "ATR-längd", minval = 1, group = grpML)
+mlMult = input.float(2.5, "ATR-multiplikator", minval = 0.1, step = 0.1, group = grpML)
+
+grpSR      = "Verifierade S/R-zoner"
+showSR     = input.bool(true, "Visa zoner", group = grpSR)
+pivLen     = input.int(8, "Pivot-längd (vänster/höger)", minval = 2, group = grpSR)
+zoneAtr    = input.float(0.6, "Zonbredd (× ATR)", minval = 0.05, step = 0.05, group = grpSR)
+minTouch   = input.int(2, "Min antal tester för 'verifierad'", minval = 1, group = grpSR)
+maxZones   = input.int(5, "Max antal zoner per sida", minval = 1, maxval = 40, group = grpSR)
+zoneExtend = input.int(20, "Förläng zoner åt höger (staplar)", minval = 0, maxval = 400, group = grpSR)
+srLookback = input.int(15, "Zon-test räknas inom (staplar)", minval = 1, group = grpSR)
+
+grpCH  = "Regressionskanal"
+showCh = input.bool(true, "Visa kanal", group = grpCH)
+chLen  = input.int(60, "Längd", minval = 5, group = grpCH)
+chDev  = input.float(2.0, "Std-avvikelser", minval = 0.1, step = 0.1, group = grpCH)
+
+grpMOM = "Steg 3 – Momentum"
+momLen = input.int(20, "Momentum-längd", minval = 2, group = grpMOM)
+
+grpREV      = "Steg 4 – Reversal (CCI)"
+cciLen      = input.int(20, "CCI-längd", minval = 2, group = grpREV)
+cciSigLen   = input.int(9, "Signallinje (SMA)", minval = 1, group = grpREV)
+obLvl       = input.float(100, "Överköpt nivå", group = grpREV)
+osLvl       = input.float(-100, "Översåld nivå", group = grpREV)
+revLookback = input.int(12, "OB/OS inom (staplar)", minval = 1, group = grpREV)
+
+grpSIG      = "Signal"
+crossWindow = input.int(5, "Max staplar efter Moneyline-kors", minval = 0, group = grpSIG)
+reqSR       = input.bool(true, "Kräv steg 1 (S/R-zon)", group = grpSIG)
+reqMom      = input.bool(true, "Kräv steg 3 (momentum)", group = grpSIG)
+reqRev      = input.bool(true, "Kräv steg 4 (reversal)", group = grpSIG)
+showBuys    = input.bool(true, "Visa köpsignaler", group = grpSIG)
+showSells   = input.bool(true, "Visa säljsignaler", group = grpSIG)
+
+grpRISK     = "Risk / Targets"
+slMode      = input.string("Swing", "SL-metod", options = ["Swing", "ATR"], group = grpRISK)
+slLookback  = input.int(5, "Swing-lookback (staplar)", minval = 1, group = grpRISK)
+slBufTicks  = input.int(4, "SL-buffert (ticks)", minval = 0, group = grpRISK)
+slAtrMult   = input.float(1.5, "SL ATR-multiplikator", minval = 0.1, step = 0.1, group = grpRISK)
+tp1R        = input.float(1.0, "TP1 (R)", minval = 0.1, step = 0.1, group = grpRISK)
+tp2R        = input.float(2.0, "TP2 (R)", minval = 0.1, step = 0.1, group = grpRISK)
+tp3R        = input.float(3.5, "TP3 (R)", minval = 0.1, step = 0.1, group = grpRISK)
+beAfterTp1  = input.bool(false, "Flytta SL till break-even efter TP1", group = grpRISK)
+exitOnFlip  = input.bool(true, "Stäng vid motsatt Moneyline-kors", group = grpRISK)
+projBars    = input.int(12, "Nivålinjer – förlängning (staplar)", minval = 1, maxval = 200, group = grpRISK)
+
+grpSTY    = "Stil"
+cBull     = input.color(#089981, "Bull", group = grpSTY)
+cBear     = input.color(#f23645, "Bear", group = grpSTY)
+cSL       = input.color(#b22833, "SL", group = grpSTY)
+cTP       = input.color(#0b5d4f, "TP", group = grpSTY)
+cMid      = input.color(#e6c229, "Kanal mittlinje", group = grpSTY)
+showTable = input.bool(true, "Visa 4-stegs checklista", group = grpSTY)
+
+// ─── Gemensamt ──────────────────────────────────────────────────────
+atr = ta.atr(14)
+
+// ─── Steg 2: Moneyline (ATR-trailing line) ──────────────────────────
+[ml, mlDir] = ta.supertrend(mlMult, mlLen)
+bull    = mlDir < 0
+crossDn = mlDir > 0 and mlDir[1] < 0
+crossUp = mlDir < 0 and mlDir[1] > 0
+plot(mlDir == mlDir[1] ? ml : na, "Moneyline", color = bull ? cBull : cBear, linewidth = 2, style = plot.style_linebr, force_overlay = true)
+
+barsSinceDn = nz(ta.barssince(crossDn), 100000)
+barsSinceUp = nz(ta.barssince(crossUp), 100000)
+
+// ─── Regressionskanal ───────────────────────────────────────────────
+lrEnd   = ta.linreg(close, chLen, 0)
+lrStart = ta.linreg(close, chLen, chLen - 1)
+lrDev   = ta.stdev(close, chLen) * chDev
+var line chMid = na
+var line chUp  = na
+var line chDn  = na
+if showCh and barstate.islast
+    line.delete(chMid)
+    line.delete(chUp)
+    line.delete(chDn)
+    x1 = bar_index - chLen + 1
+    chMid := line.new(x1, lrStart, bar_index, lrEnd, extend = extend.right, color = cMid, style = line.style_dashed, width = 1, force_overlay = true)
+    chUp  := line.new(x1, lrStart + lrDev, bar_index, lrEnd + lrDev, extend = extend.right, color = color.new(color.white, 55), width = 1, force_overlay = true)
+    chDn  := line.new(x1, lrStart - lrDev, bar_index, lrEnd - lrDev, extend = extend.right, color = color.new(color.white, 55), width = 1, force_overlay = true)
+
+// ─── Steg 1: Verifierade S/R-zoner ──────────────────────────────────
+type Zone
+    box   bx
+    float top
+    float bot
+    int   touches  = 1
+    int   lastTouch = 0
+
+var array<Zone> resZones = array.new<Zone>()
+var array<Zone> supZones = array.new<Zone>()
+
+f_style(Zone z, bool isRes) =>
+    bool ver = z.touches >= minTouch
+    color c  = isRes ? cBear : cBull
+    z.bx.set_bgcolor(ver ? color.new(c, 85) : color.new(color.gray, 90))
+    z.bx.set_border_color(ver ? color.new(c, 50) : color.new(color.gray, 70))
+    z.bx.set_text(ver ? (isRes ? "Verified Resistance" : "Verified Support") + " ×" + str.tostring(z.touches) : "")
+
+f_addZone(array<Zone> zones, float price, bool isRes, float zw, int leftBar) =>
+    float top = isRes ? price : price + zw
+    float bot = isRes ? price - zw : price
+    bool merged = false
+    if zones.size() > 0
+        for z in zones
+            if not merged and top >= z.bot and bot <= z.top
+                z.touches += 1
+                z.top := math.max(z.top, top)
+                z.bot := math.min(z.bot, bot)
+                z.bx.set_top(z.top)
+                z.bx.set_bottom(z.bot)
+                f_style(z, isRes)
+                merged := true
+    if not merged
+        b = box.new(leftBar, top, bar_index + zoneExtend, bot, border_width = 1,
+             text_color = color.new(color.white, 20), text_size = size.small,
+             text_halign = text.align_left, text_valign = text.align_top, force_overlay = true)
+        z = Zone.new(b, top, bot, 1, bar_index)
+        f_style(z, isRes)
+        zones.unshift(z)
+        if zones.size() > maxZones
+            Zone old = zones.pop()
+            old.bx.delete()
+    merged
+
+// Returnerar true om en VERIFIERAD zon testas på denna stapel
+f_update(array<Zone> zones, bool isRes, float tol) =>
+    bool hit = false
+    if zones.size() > 0
+        for i = zones.size() - 1 to 0
+            Zone z = zones.get(i)
+            bool broken = isRes ? close > z.top + tol : close < z.bot - tol
+            if broken
+                z.bx.set_right(bar_index)
+                z.bx.set_bgcolor(color.new(color.gray, 94))
+                z.bx.set_border_color(color.new(color.gray, 85))
+                z.bx.set_text("")
+                zones.remove(i)
+            else
+                bool inZone = high >= z.bot and low <= z.top
+                if inZone
+                    if bar_index - z.lastTouch > 2
+                        z.touches += 1
+                        f_style(z, isRes)
+                    z.lastTouch := bar_index
+                    if z.touches >= minTouch
+                        hit := true
+                z.bx.set_right(bar_index + zoneExtend)
+    hit
+
+ph = ta.pivothigh(high, pivLen, pivLen)
+pl = ta.pivotlow(low, pivLen, pivLen)
+zw = atr * zoneAtr
+
+if showSR and not na(ph)
+    f_addZone(resZones, ph, true, zw, bar_index - pivLen)
+if showSR and not na(pl)
+    f_addZone(supZones, pl, false, zw, bar_index - pivLen)
+
+resHit = showSR ? f_update(resZones, true, atr * 0.1) : false
+supHit = showSR ? f_update(supZones, false, atr * 0.1) : false
+recentRes = nz(ta.barssince(resHit), 100000) <= srLookback
+recentSup = nz(ta.barssince(supHit), 100000) <= srLookback
+
+// ─── Steg 3: Momentum (samma formel som "Moneyline Momentum") ───────
+mom    = ta.linreg(close - math.avg(math.avg(ta.highest(high, momLen), ta.lowest(low, momLen)), ta.sma(close, momLen)), momLen, 0)
+momNeg = mom < mom[1]
+momPos = mom > mom[1]
+
+// ─── Steg 4: Reversal (samma formel som "Moneyline Reversal") ───────
+cci     = ta.cci(hlc3, cciLen)
+cciSig  = ta.sma(cci, cciSigLen)
+revBear = cci < cciSig and ta.highest(cci, revLookback) >= obLvl
+revBull = cci > cciSig and ta.lowest(cci, revLookback) <= osLvl
+
+// ─── Signaler ───────────────────────────────────────────────────────
+s1S = not reqSR or recentRes
+s2S = not bull and barsSinceDn <= crossWindow
+s3S = not reqMom or momNeg
+s4S = not reqRev or revBear
+
+s1B = not reqSR or recentSup
+s2B = bull and barsSinceUp <= crossWindow
+s3B = not reqMom or momPos
+s4B = not reqRev or revBull
+
+var int lastSigDir = 0
+if crossDn or crossUp
+    lastSigDir := 0
+
+sellSig = showSells and barstate.isconfirmed and s1S and s2S and s3S and s4S and lastSigDir != -1
+buySig  = showBuys  and barstate.isconfirmed and s1B and s2B and s3B and s4B and lastSigDir != 1
+
+// ─── Trade-hantering (Entry / SL / TP) ──────────────────────────────
+type Trade
+    int          dir
+    float        entry
+    float        sl
+    float        tp1
+    float        tp2
+    float        tp3
+    int          startBar
+    bool         active = true
+    bool         hit1   = false
+    bool         hit2   = false
+    array<line>  lns
+    array<label> lbls
+
+var Trade tr = na
+
+f_level(array<line> lns, array<label> lbls, float y, color col, string txt) =>
+    lns.push(line.new(bar_index, y, bar_index + projBars, y, color = col, width = 1, force_overlay = true))
+    lbls.push(label.new(bar_index + projBars, y, txt + " " + str.tostring(y, format.mintick),
+         style = label.style_label_left, color = col, textcolor = color.white, size = size.small, force_overlay = true))
+
+f_mark(Trade t, string txt, color col) =>
+    bool isS = t.dir == -1
+    label.new(bar_index, isS ? low : high, txt, style = isS ? label.style_label_up : label.style_label_down,
+         color = col, textcolor = color.white, size = size.tiny, force_overlay = true)
+
+f_close(Trade t, string reason, color col) =>
+    t.active := false
+    f_mark(t, reason, col)
+    for ln in t.lns
+        ln.set_x2(bar_index)
+    for lb in t.lbls
+        lb.set_x(bar_index)
+    true
+
+// Hantera öppen trade (innan ny signal, så nya trades inte testas på sin egen stapel)
+if not na(tr)
+    if tr.active and bar_index > tr.startBar
+        bool isS   = tr.dir == -1
+        bool slHit = isS ? high >= tr.sl : low <= tr.sl
+        bool t1    = isS ? low <= tr.tp1 : high >= tr.tp1
+        bool t2    = isS ? low <= tr.tp2 : high >= tr.tp2
+        bool t3    = isS ? low <= tr.tp3 : high >= tr.tp3
+        if slHit
+            f_close(tr, tr.hit1 ? "SL (BE)" : "SL ✗", cSL)
+        else
+            if t1 and not tr.hit1
+                tr.hit1 := true
+                f_mark(tr, "TP1 ✓", cTP)
+                if beAfterTp1
+                    tr.sl := tr.entry
+                    line ls = tr.lns.get(1)
+                    ls.set_y1(tr.entry)
+                    ls.set_y2(tr.entry)
+                    label lb = tr.lbls.get(1)
+                    lb.set_y(tr.entry)
+                    lb.set_text("SL BE " + str.tostring(tr.entry, format.mintick))
+            if t2 and not tr.hit2
+                tr.hit2 := true
+                f_mark(tr, "TP2 ✓", cTP)
+            if t3
+                f_close(tr, "TP3 ✓", cTP)
+            else if exitOnFlip and (isS ? crossUp : crossDn)
+                f_close(tr, "Exit", color.gray)
+        if tr.active
+            for ln in tr.lns
+                ln.set_x2(bar_index + projBars)
+            for lb in tr.lbls
+                lb.set_x(bar_index + projBars)
+
+swingHi = ta.highest(high, slLookback)
+swingLo = ta.lowest(low, slLookback)
+
+if sellSig or buySig
+    int d = sellSig ? -1 : 1
+    if not na(tr)
+        if tr.active
+            f_close(tr, "Reverse", color.gray)
+    float entry = close
+    float buf   = slBufTicks * syminfo.mintick
+    float slRaw = slMode == "Swing" ? (d == -1 ? swingHi + buf : swingLo - buf) : entry - d * atr * slAtrMult
+    float sl    = math.round_to_mintick(slRaw)
+    float risk  = math.max(math.abs(entry - sl), syminfo.mintick)
+    float tp1   = math.round_to_mintick(entry + d * risk * tp1R)
+    float tp2   = math.round_to_mintick(entry + d * risk * tp2R)
+    float tp3   = math.round_to_mintick(entry + d * risk * tp3R)
+
+    lns  = array.new<line>()
+    lbls = array.new<label>()
+    f_level(lns, lbls, entry, d == -1 ? cBear : cBull, d == -1 ? "SELL" : "BUY")
+    f_level(lns, lbls, sl,  cSL, "SL")
+    f_level(lns, lbls, tp1, cTP, "TP1")
+    f_level(lns, lbls, tp2, cTP, "TP2")
+    f_level(lns, lbls, tp3, cTP, "TP3")
+    tr := Trade.new(dir = d, entry = entry, sl = sl, tp1 = tp1, tp2 = tp2, tp3 = tp3,
+         startBar = bar_index, lns = lns, lbls = lbls)
+
+    label.new(bar_index, d == -1 ? high : low, d == -1 ? "Sell" : "Buy",
+         style = d == -1 ? label.style_label_down : label.style_label_up,
+         color = d == -1 ? cBear : cBull, textcolor = color.white, size = size.small, force_overlay = true)
+    lastSigDir := d
+
+    alert((d == -1 ? "SELL " : "BUY ") + syminfo.ticker +
+         " | Entry " + str.tostring(entry, format.mintick) +
+         " | SL "    + str.tostring(sl,    format.mintick) +
+         " | TP1 "   + str.tostring(tp1,   format.mintick) +
+         " | TP2 "   + str.tostring(tp2,   format.mintick) +
+         " | TP3 "   + str.tostring(tp3,   format.mintick), alert.freq_once_per_bar_close)
+
+alertcondition(sellSig, "Moneyline Sell", "Moneyline 4-step SELL på {{ticker}} @ {{close}}")
+alertcondition(buySig,  "Moneyline Buy",  "Moneyline 4-step BUY på {{ticker}} @ {{close}}")
+
+// ─── 4-stegs checklista ─────────────────────────────────────────────
+var table tbl = table.new(position.top_right, 2, 5, bgcolor = color.new(#131722, 15),
+     border_color = color.new(color.white, 85), border_width = 1, force_overlay = true)
+
+f_row(int r, string txt, bool ok) =>
+    table.cell(tbl, 0, r, txt, text_color = color.white, text_size = size.small, text_halign = text.align_left)
+    table.cell(tbl, 1, r, ok ? "✅" : "❌", text_size = size.small)
+
+if showTable and barstate.islast
+    bool bv = not bull
+    table.cell(tbl, 0, 0, bv ? "4-Step SELL" : "4-Step BUY", text_color = bv ? cBear : cBull, text_size = size.normal)
+    table.cell(tbl, 1, 0, "", text_size = size.small)
+    f_row(1, bv ? "1. Verified Resistance" : "1. Verified Support", bv ? s1S : s1B)
+    f_row(2, "2. Moneyline Cross",                                  bv ? s2S : s2B)
+    f_row(3, bv ? "3. Negative Momentum" : "3. Positive Momentum",  bv ? s3S : s3B)
+    f_row(4, "4. Verified Reversal",                                bv ? s4S : s4B)
+
+
+// ════════════════════════════════════════════════════════════════════
+//  NEDRE PANEL – Reversal (övre del) + Momentum (nedre del)
+// ════════════════════════════════════════════════════════════════════
+grpPANE  = "Nedre panel"
+showRevP = input.bool(true, "Visa Reversal (CCI-candles)", group = grpPANE)
+showMomP = input.bool(true, "Visa Momentum-histogram", group = grpPANE)
+momSmLen = input.int(6, "Momentum utjämning (EMA)", minval = 1, group = grpPANE)
+cRevUp   = input.color(#2962ff, "Reversal över signal", group = grpPANE)
+cRevDn   = input.color(#ff1744, "Reversal under signal", group = grpPANE)
+cUpUp    = input.color(#00c853, "Momentum positiv & stigande", group = grpPANE)
+cUpDn    = input.color(#ff9800, "Momentum positiv & avtagande", group = grpPANE)
+cDnDn    = input.color(#ff1744, "Momentum negativ & fallande", group = grpPANE)
+cDnUp    = input.color(#8e1b2d, "Momentum negativ & avtagande", group = grpPANE)
+
+// Momentum normaliseras till ±100 och läggs under CCI-delen när båda visas
+momBase  = showRevP and showMomP ? -350.0 : 0.0
+momScale = ta.highest(math.abs(mom), 200)
+momN     = momScale > 0 ? mom / momScale * 100 : 0.0
+momSm    = ta.ema(momN, momSmLen)
+
+// --- Reversal (CCI-candles)
+rO   = nz(cci[1], cci)
+rH   = math.max(rO, cci)
+rL   = math.min(rO, cci)
+rCol = cci >= cciSig ? cRevUp : cRevDn
+
+hOb  = hline(showRevP ? obLvl : na,     "Överköpt", color = color.new(cRevDn, 60), linestyle = hline.style_dotted)
+hOb2 = hline(showRevP ? obLvl * 2 : na, "OB-tak",   color = color.new(cRevDn, 100))
+hOs  = hline(showRevP ? osLvl : na,     "Översåld", color = color.new(cRevUp, 60), linestyle = hline.style_dotted)
+hOs2 = hline(showRevP ? osLvl * 2 : na, "OS-golv",  color = color.new(cRevUp, 100))
+fill(hOb, hOb2, color = color.new(#880e4f, 75), title = "OB-zon")
+fill(hOs, hOs2, color = color.new(#0d47a1, 80), title = "OS-zon")
+hline(showRevP ? 0 : na, "Reversal noll", color = color.new(color.white, 20), linestyle = hline.style_solid)
+
+plotcandle(showRevP ? rO : na, showRevP ? rH : na, showRevP ? rL : na, showRevP ? cci : na, "Reversal",
+     color = rCol, wickcolor = rCol, bordercolor = rCol)
+plot(showRevP ? cciSig : na, "Reversal signal", color = color.white, linewidth = 1)
+
+revDnX = ta.crossunder(cci, cciSig) and ta.highest(cci, revLookback) >= obLvl
+revUpX = ta.crossover(cci, cciSig) and ta.lowest(cci, revLookback) <= osLvl
+plotshape(showRevP and revDnX ? math.max(rH, obLvl) + 20 : na, "Reversal ned", shape.triangledown, location.absolute, cRevDn, size = size.tiny)
+plotshape(showRevP and revUpX ? math.min(rL, osLvl) - 20 : na, "Reversal upp", shape.triangleup,   location.absolute, cRevUp, size = size.tiny)
+
+// --- Momentum
+mCol = mom >= 0 ? (mom > mom[1] ? cUpUp : cUpDn) : (mom < mom[1] ? cDnDn : cDnUp)
+plot(showMomP ? momBase + momN : na, "Momentum", color = mCol, style = plot.style_histogram, linewidth = 2, histbase = momBase)
+plot(showMomP ? momBase + momSm : na, "Momentum utjämnad", color = color.white, linewidth = 2)
+
+sqzOn    = 2.0 * ta.stdev(close, momLen) < 1.5 * ta.sma(ta.tr(true), momLen)
+plot(showMomP ? momBase : na, "Squeeze", color = sqzOn ? color.white : color.new(color.gray, 50), style = plot.style_cross, linewidth = 1)
+
+alertcondition(revDnX, "Verified Reversal (bear)", "Bearish reversal på {{ticker}}")
+alertcondition(revUpX, "Verified Reversal (bull)", "Bullish reversal på {{ticker}}")
