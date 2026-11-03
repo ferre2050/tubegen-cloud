@@ -1,0 +1,43 @@
+//@version=6
+// ════════════════════════════════════════════════════════════════════
+//  Moneyline Reversal  (egen panel – steg 4 i 4-Step Entry)
+//  CCI ritad som "candles": blå = över signallinjen, röd = under.
+//  ▼ = Verified Reversal (kors ned under signallinjen efter överköpt)
+//  ▲ = Verified Reversal (kors upp över signallinjen efter översålt)
+// ════════════════════════════════════════════════════════════════════
+indicator("Moneyline Reversal", shorttitle = "ML Reversal", overlay = false)
+
+len      = input.int(20, "CCI-längd", minval = 2)
+sigLen   = input.int(9, "Signallinje (SMA)", minval = 1)
+ob       = input.float(100, "Överköpt nivå")
+os       = input.float(-100, "Översåld nivå")
+lookback = input.int(12, "OB/OS inom (staplar)", minval = 1)
+cUp      = input.color(#2962ff, "Över signal")
+cDn      = input.color(#ff1744, "Under signal")
+
+c   = ta.cci(hlc3, len)
+sig = ta.sma(c, sigLen)
+o   = nz(c[1], c)
+h   = math.max(o, c)
+l   = math.min(o, c)
+col = c >= sig ? cUp : cDn
+
+// Zoner
+hOb  = hline(ob,      "Överköpt",  color = color.new(cDn, 60), linestyle = hline.style_dotted)
+hOb2 = hline(ob * 2,  "OB-tak",    color = color.new(cDn, 100))
+hOs  = hline(os,      "Översåld",  color = color.new(cUp, 60), linestyle = hline.style_dotted)
+hOs2 = hline(os * 2,  "OS-golv",   color = color.new(cUp, 100))
+fill(hOb, hOb2, color = color.new(#880e4f, 75), title = "OB-zon")
+fill(hOs, hOs2, color = color.new(#0d47a1, 80), title = "OS-zon")
+hline(0, "Noll", color = color.new(color.white, 20), linestyle = hline.style_solid)
+
+plotcandle(o, h, l, c, "CCI", color = col, wickcolor = col, bordercolor = col)
+plot(sig, "Signal", color = color.white, linewidth = 1)
+
+revDn = ta.crossunder(c, sig) and ta.highest(c, lookback) >= ob
+revUp = ta.crossover(c, sig) and ta.lowest(c, lookback) <= os
+plotshape(revDn ? math.max(h, ob) + 20 : na, "Reversal ned", shape.triangledown, location.absolute, cDn, size = size.tiny)
+plotshape(revUp ? math.min(l, os) - 20 : na, "Reversal upp", shape.triangleup,   location.absolute, cUp, size = size.tiny)
+
+alertcondition(revDn, "Verified Reversal (bear)", "Bearish reversal på {{ticker}}")
+alertcondition(revUp, "Verified Reversal (bull)", "Bullish reversal på {{ticker}}")

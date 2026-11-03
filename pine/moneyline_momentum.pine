@@ -1,0 +1,36 @@
+//@version=6
+// ════════════════════════════════════════════════════════════════════
+//  Moneyline Momentum  (egen panel – steg 3 i 4-Step Entry)
+//  Histogram: grön = positiv & stigande, orange = positiv men avtagande,
+//             röd = negativ & fallande, mörkröd = negativ men avtagande.
+//  Vit linje = utjämnat momentum. Prickar på nollinjen = squeeze (BB i KC).
+// ════════════════════════════════════════════════════════════════════
+indicator("Moneyline Momentum", shorttitle = "ML Momentum", overlay = false)
+
+len     = input.int(20, "Momentum-längd", minval = 2)
+sigLen  = input.int(6, "Utjämningslinje (EMA)", minval = 1)
+bbMult  = input.float(2.0, "BB-multiplikator", step = 0.1)
+kcMult  = input.float(1.5, "KC-multiplikator", step = 0.1)
+cUpUp   = input.color(#00c853, "Positiv & stigande")
+cUpDn   = input.color(#ff9800, "Positiv & avtagande")
+cDnDn   = input.color(#ff1744, "Negativ & fallande")
+cDnUp   = input.color(#8e1b2d, "Negativ & avtagande")
+
+mom = ta.linreg(close - math.avg(math.avg(ta.highest(high, len), ta.lowest(low, len)), ta.sma(close, len)), len, 0)
+sig = ta.ema(mom, sigLen)
+
+col = mom >= 0 ? (mom > mom[1] ? cUpUp : cUpDn) : (mom < mom[1] ? cDnDn : cDnUp)
+plot(mom, "Momentum", color = col, style = plot.style_histogram, linewidth = 2)
+plot(sig, "Utjämnad", color = color.white, linewidth = 2)
+
+// Squeeze-prickar
+basis  = ta.sma(close, len)
+bbDev  = bbMult * ta.stdev(close, len)
+kcRng  = kcMult * ta.sma(ta.tr(true), len)
+sqzOn  = basis - bbDev > basis - kcRng and basis + bbDev < basis + kcRng
+plot(0, "Squeeze", color = sqzOn ? color.new(color.white, 0) : color.new(color.gray, 50), style = plot.style_cross, linewidth = 1)
+
+momNeg = mom < mom[1] and mom[1] >= mom[2]
+momPos = mom > mom[1] and mom[1] <= mom[2]
+alertcondition(momNeg, "Negative momentum", "Momentum vänder ned på {{ticker}}")
+alertcondition(momPos, "Positive momentum", "Momentum vänder upp på {{ticker}}")
