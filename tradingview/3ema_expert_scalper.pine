@@ -1,0 +1,408 @@
+//@version=6
+// ═══════════════════════════════════════════════════════════════════════════════
+//  3EMA EXPERT · SCALPER
+//  Fristående indikator byggd på reglerna i "Teknik 3EMA Expert" (EMA 8 / 21 / 125).
+//
+//  KÖP  = pris > EMA125, EMA8 > EMA21 > EMA125, HH-HL, pullback till EMA8/21 eller
+//         stöd, bekräftande bullish candle, inte för nära starkt motstånd.
+//  SÄLJ = spegelvänt.
+//  Ett EMA-kors är aldrig en signal i sig.
+//
+//  Signaler skapas först när candlen har stängt och ritas aldrig om i efterhand.
+//  Statistiken räknas utan spread, courtage och slippage.
+// ═══════════════════════════════════════════════════════════════════════════════
+indicator("3EMA Expert Scalper", "3EMA Expert", overlay = true, max_lines_count = 500, max_labels_count = 500, max_boxes_count = 500)
+
+// ─── INSTÄLLNINGAR ─────────────────────────────────────────────────────────────
+G_EMA = "3EMA"
+int lenFast  = input.int(8,   "EMA snabb (timing)",   minval = 1, group = G_EMA)
+int lenMid   = input.int(21,  "EMA mellan (momentum)", minval = 1, group = G_EMA)
+int lenSlow  = input.int(125, "EMA lång (trendfilter)", minval = 1, group = G_EMA)
+
+G_FLT = "Filter – när entry är förbjuden"
+bool  useStruct  = input.bool(true,  "Kräv marknadsstruktur (HH-HL / LH-LL)", group = G_FLT)
+int   swingLen   = input.int(5,      "Swing-längd för struktur", minval = 2, group = G_FLT)
+int   pbBars     = input.int(3,      "Pullback inom senaste X candles", minval = 1, group = G_FLT)
+int   maxCross   = input.int(2,      "Choppy: max antal EMA 8/21-kors på 30 candles", minval = 0, group = G_FLT)
+float minSlope   = input.float(0.3,  "Sidledes: minsta lutning på EMA lång (x ATR per 10 candles)", minval = 0, step = 0.1, group = G_FLT)
+float maxDist    = input.float(1.5,  "Max avstånd till EMA mellan (x ATR)", minval = 0.1, step = 0.1, group = G_FLT)
+int   srLen      = input.int(20,     "Stöd/motstånd: pivot-längd", minval = 3, group = G_FLT)
+float minRoom    = input.float(1.0,  "Minsta utrymme till motstående S/R (x risk)", minval = 0, step = 0.25, group = G_FLT)
+bool  useNews    = input.bool(true,  "Blockera entry runt fasta USA-nyhetstider", group = G_FLT, tooltip = "Blockerar 08:30 (CPI, NFP m.m.) och 14:00 (FOMC) New York-tid, normalt 14:30 och 20:00 svensk tid. TradingView ger inte indikatorer tillgång till nyhetskalendern, så tiderna blockeras alla dagar.")
+int   newsPre    = input.int(5,      "Minuter före nyhet", minval = 0, group = G_FLT)
+int   newsPostA  = input.int(15,     "Minuter efter 08:30", minval = 0, group = G_FLT)
+int   newsPostB  = input.int(30,     "Minuter efter 14:00", minval = 0, group = G_FLT)
+
+G_RSK = "Stop Loss & Take Profit"
+int   slLook   = input.int(10,    "SL bakom swing high/low, senaste X candles", minval = 1, group = G_RSK)
+float slBuf    = input.float(0.2, "SL-marginal (x ATR)", minval = 0, step = 0.1, group = G_RSK)
+float minRisk  = input.float(0.5, "Minsta SL-avstånd (x ATR)", minval = 0.1, step = 0.1, group = G_RSK)
+float tp1R     = input.float(1.0, "TP1 (x risk)", minval = 0.1, step = 0.25, group = G_RSK)
+float tp2R     = input.float(2.0, "TP2 (x risk)", minval = 0.1, step = 0.25, group = G_RSK)
+float tp3R     = input.float(3.0, "TP3 (x risk)", minval = 0.1, step = 0.25, group = G_RSK)
+
+G_VIS = "Utseende"
+int    keepN     = input.int(6,       "Antal affärer som ritas", minval = 1, maxval = 40, group = G_VIS)
+bool   showSR    = input.bool(true,   "Visa närmaste stöd/motstånd", group = G_VIS)
+bool   showDash  = input.bool(true,   "Visa dashboard", group = G_VIS)
+bool   showCheck = input.bool(false,  "Visa checklista (KÖP / SÄLJ)", group = G_VIS)
+string dashPos   = input.string("Nere vänster", "Dashboard-position", options = ["Uppe höger", "Uppe vänster", "Nere höger", "Nere vänster"], group = G_VIS)
+string dashSize  = input.string("Liten", "Textstorlek", options = ["Mini", "Liten", "Normal"], group = G_VIS)
+float  riskPct   = input.float(1.0,   "Risk per affär i % (för avkastning i %)", minval = 0.01, step = 0.25, group = G_VIS)
+
+// ─── FÄRGER ────────────────────────────────────────────────────────────────────
+color C_UP    = #12B886
+color C_DN    = #F03E5E
+color C_GOLD  = #D9A441
+color C_BG    = #0B1424
+color C_ROW   = #121F35
+color C_LINE  = #22324D
+color C_TXT   = #E6ECF5
+color C_MUTE  = #8595AF
+
+// ─── INDIKATORER ───────────────────────────────────────────────────────────────
+float e1  = ta.ema(close, lenFast)
+float e2  = ta.ema(close, lenMid)
+float e3  = ta.ema(close, lenSlow)
+float atr = ta.atr(14)
+
+// Marknadsstruktur
+var float ph1 = na
+var float ph2 = na
+var float pl1 = na
+var float pl2 = na
+float ph = ta.pivothigh(high, swingLen, swingLen)
+float pl = ta.pivotlow(low, swingLen, swingLen)
+if not na(ph)
+    ph2 := ph1
+    ph1 := ph
+if not na(pl)
+    pl2 := pl1
+    pl1 := pl
+bool hhhl = ph1 > ph2 and pl1 > pl2
+bool lhll = ph1 < ph2 and pl1 < pl2
+
+// Starka stöd- och motståndsnivåer (de 6 senaste topparna och bottnarna)
+var array<float> srHi = array.new<float>()
+var array<float> srLo = array.new<float>()
+float bigH = ta.pivothigh(high, srLen, srLen)
+float bigL = ta.pivotlow(low, srLen, srLen)
+if not na(bigH)
+    srHi.push(bigH)
+    if srHi.size() > 6
+        srHi.shift()
+if not na(bigL)
+    srLo.push(bigL)
+    if srLo.size() > 6
+        srLo.shift()
+
+float resist  = na
+float support = na
+for lv in srHi
+    if lv > close and (na(resist) or lv < resist)
+        resist := lv
+    if lv < close and (na(support) or lv > support)
+        support := lv
+for lv in srLo
+    if lv > close and (na(resist) or lv < resist)
+        resist := lv
+    if lv < close and (na(support) or lv > support)
+        support := lv
+
+// ─── REGLER ────────────────────────────────────────────────────────────────────
+// 1-3. Trend, momentum, alignment
+bool upTrend = close > e3 and e1 > e2 and e2 > e3
+bool dnTrend = close < e3 and e1 < e2 and e2 < e3
+
+// 4. Sidledes och choppy
+float slope    = (e3 - e3[10]) / atr
+bool  crossed  = (e1 > e2) != (e1[1] > e2[1])
+float nCross   = math.sum(crossed ? 1 : 0, 30)
+bool  notChop  = nCross <= maxCross
+bool  slopeUp  = slope > minSlope
+bool  slopeDn  = slope < -minSlope
+
+// 5. Struktur
+bool strUp = not useStruct or hhhl
+bool strDn = not useStruct or lhll
+
+// 6. Pullback till EMA 8/21 eller stöd/motstånd
+bool touchL  = low  <= e1 or (not na(support) and low  <= support + 0.25 * atr)
+bool touchS  = high >= e1 or (not na(resist)  and high >= resist  - 0.25 * atr)
+int  sinceL  = ta.barssince(touchL)
+int  sinceS  = ta.barssince(touchS)
+bool pullL   = not na(sinceL) and sinceL < pbBars
+bool pullS   = not na(sinceS) and sinceS < pbBars
+
+// 7. Bekräftande candle: stänger bortom föregående candle, eller tydlig pin bar
+float body   = math.abs(close - open)
+float wickLo = math.min(open, close) - low
+float wickHi = high - math.max(open, close)
+bool  confL  = close > open and close > e1 and (close > high[1] or wickLo >= 2 * body)
+bool  confS  = close < open and close < e1 and (close < low[1]  or wickHi >= 2 * body)
+
+// 8. Inte för långt från EMA
+bool nearL = close - e2 <= maxDist * atr
+bool nearS = e2 - close <= maxDist * atr
+
+// 9. SL bakom swing, samt utrymme till motstående nivå
+float riskL = math.max(close - (ta.lowest(low, slLook) - slBuf * atr), minRisk * atr)
+float riskS = math.max((ta.highest(high, slLook) + slBuf * atr) - close, minRisk * atr)
+bool  roomL = na(resist)  or resist - close  >= minRoom * riskL
+bool  roomS = na(support) or close - support >= minRoom * riskS
+
+// 10. Nyhetstider (New York-tid)
+int  nyMin   = hour(time, "America/New_York") * 60 + minute(time, "America/New_York")
+int  nyEnd   = nyMin + int(timeframe.in_seconds() / 60)
+bool inNewsA = nyMin < 510 + newsPostA and nyEnd > 510 - newsPre
+bool inNewsB = nyMin < 840 + newsPostB and nyEnd > 840 - newsPre
+bool noNews  = not useNews or not (inNewsA or inNewsB)
+
+bool warm    = bar_index >= math.max(lenSlow * 2, 31)
+bool setupL  = warm and upTrend and slopeUp and notChop and strUp and pullL and confL and nearL and roomL and noNews
+bool setupS  = warm and dnTrend and slopeDn and notChop and strDn and pullS and confS and nearS and roomS and noNews
+
+// ─── AFFÄRSHANTERING ───────────────────────────────────────────────────────────
+type Trade
+    int          dir
+    int          bar
+    float        entry
+    float        sl
+    float        risk
+    box          boxTP
+    box          boxSL
+    array<line>  lines
+    array<label> tags
+
+var array<Trade> trades = array.new<Trade>()
+var bool  active = false
+var int   dir    = 0
+var int   entBar = 0
+var float entry  = na
+var float sl     = na
+var float risk   = na
+var array<bool>  hit    = array.new<bool>(3, false)
+var array<int>   wins   = array.new<int>(3, 0)
+var array<int>   losses = array.new<int>(3, 0)
+var array<float> sumR   = array.new<float>(3, 0.0)
+var int   nTrades   = 0
+var int   firstTime = na
+
+array<float> mult = array.from(tp1R, tp2R, tp3R)
+
+if warm and na(firstTime)
+    firstTime := time
+
+f_price(float p) => str.tostring(p, format.mintick)
+
+// Uppdatera öppen affär. Träffas SL och TP i samma candle räknas det som SL.
+bool evSL = false
+int  evTP = 0
+bool closedNow = false
+if active and bar_index > entBar
+    bool slHit = dir > 0 ? low <= sl : high >= sl
+    if slHit
+        float exitPx = dir > 0 ? math.min(open, sl) : math.max(open, sl)
+        float lossR  = dir * (exitPx - entry) / risk
+        for k = 0 to 2
+            if not hit.get(k)
+                losses.set(k, losses.get(k) + 1)
+                sumR.set(k, sumR.get(k) + lossR)
+        evSL := true
+        closedNow := true
+    else
+        for k = 0 to 2
+            if not hit.get(k)
+                float tpPx = entry + dir * mult.get(k) * risk
+                if dir > 0 ? high >= tpPx : low <= tpPx
+                    hit.set(k, true)
+                    wins.set(k, wins.get(k) + 1)
+                    sumR.set(k, sumR.get(k) + mult.get(k))
+                    evTP := k + 1
+        if hit.get(0) and hit.get(1) and hit.get(2)
+            closedNow := true
+
+    // Flytta fram grafiken
+    Trade t = trades.last()
+    t.boxTP.set_right(bar_index)
+    t.boxSL.set_right(bar_index)
+    for ln in t.lines
+        ln.set_x2(bar_index)
+    for [i, lb] in t.tags
+        lb.set_x(bar_index + 2)
+        if i >= 2 and hit.get(i - 2)
+            lb.set_text("✓ TP" + str.tostring(i - 1) + "  " + f_price(entry + dir * mult.get(i - 2) * risk))
+            lb.set_color(C_UP)
+            lb.set_textcolor(color.white)
+
+    // Stängd affär: tona ner och krymp etiketterna så att den aktuella syns bäst
+    if closedNow
+        active := false
+        t.boxTP.set_bgcolor(color.new(C_UP, 92))
+        t.boxSL.set_bgcolor(color.new(C_DN, evSL ? 82 : 94))
+        for [i, lb] in t.tags
+            lb.set_x(bar_index)
+            lb.set_size(size.tiny)
+            lb.set_color(color.new(color.black, 100))
+            bool ok = i >= 2 ? hit.get(i - 2) : false
+            lb.set_textcolor(i == 0 ? C_GOLD : i == 1 ? (evSL ? C_DN : C_MUTE) : ok ? C_UP : C_MUTE)
+            lb.set_text(i == 0 ? "Entry" : i == 1 ? (evSL ? "✕ SL" : "SL") : (ok ? "✓ TP" : "TP") + str.tostring(i - 1))
+
+// Ny signal, endast på stängd candle och när ingen affär är öppen
+bool goL = setupL and not active and barstate.isconfirmed
+bool goS = setupS and not active and barstate.isconfirmed
+
+if goL or goS
+    active  := true
+    dir     := goL ? 1 : -1
+    entBar  := bar_index
+    entry   := close
+    risk    := goL ? riskL : riskS
+    sl      := entry - dir * risk
+    nTrades += 1
+    hit.fill(false)
+    float tpFar = entry + dir * math.max(tp1R, tp2R, tp3R) * risk
+
+    Trade t = Trade.new(dir, bar_index, entry, sl, risk)
+    t.boxTP := box.new(bar_index, math.max(entry, tpFar), bar_index + 1, math.min(entry, tpFar), border_color = color.new(C_UP, 100), bgcolor = color.new(C_UP, 86))
+    t.boxSL := box.new(bar_index, math.max(entry, sl), bar_index + 1, math.min(entry, sl), border_color = color.new(C_DN, 100), bgcolor = color.new(C_DN, 82))
+    t.lines := array.new<line>()
+    t.tags  := array.new<label>()
+    t.lines.push(line.new(bar_index, entry, bar_index + 1, entry, color = C_GOLD, width = 2))
+    t.lines.push(line.new(bar_index, sl, bar_index + 1, sl, color = C_DN, width = 2))
+    t.tags.push(label.new(bar_index + 2, entry, "ENTRY  " + f_price(entry), style = label.style_label_left, color = C_GOLD, textcolor = C_BG, size = size.small))
+    t.tags.push(label.new(bar_index + 2, sl, "SL  " + f_price(sl), style = label.style_label_left, color = C_DN, textcolor = color.white, size = size.small))
+    for k = 0 to 2
+        float tpPx = entry + dir * mult.get(k) * risk
+        t.lines.push(line.new(bar_index, tpPx, bar_index + 1, tpPx, color = color.new(C_UP, 40 - k * 20), width = 1, style = line.style_dashed))
+        t.tags.push(label.new(bar_index + 2, tpPx, "TP" + str.tostring(k + 1) + "  " + f_price(tpPx), style = label.style_label_left, color = color.new(C_UP, 70), textcolor = chart.fg_color, size = size.small))
+    trades.push(t)
+
+    if trades.size() > keepN
+        Trade old = trades.shift()
+        old.boxTP.delete()
+        old.boxSL.delete()
+        for ln in old.lines
+            ln.delete()
+        for lb in old.tags
+            lb.delete()
+
+// ─── GRAF ──────────────────────────────────────────────────────────────────────
+pFast = plot(e1, "EMA snabb",  color = C_UP, linewidth = 2)
+pMid  = plot(e2, "EMA mellan", color = C_DN, linewidth = 2)
+plot(e3, "EMA lång", color = chart.fg_color, linewidth = 2)
+fill(pFast, pMid, color = e1 > e2 ? color.new(C_UP, 82) : color.new(C_DN, 82), title = "Momentumband")
+
+plotshape(goL, "KÖP",  style = shape.labelup,   location = location.belowbar, color = C_UP, textcolor = color.white, text = "KÖP",  size = size.small)
+plotshape(goS, "SÄLJ", style = shape.labeldown, location = location.abovebar, color = C_DN, textcolor = color.white, text = "SÄLJ", size = size.small)
+
+var line  lnRes = na
+var line  lnSup = na
+var label lbRes = na
+var label lbSup = na
+if showSR and barstate.islast
+    line.delete(lnRes)
+    line.delete(lnSup)
+    label.delete(lbRes)
+    label.delete(lbSup)
+    int x1 = math.max(bar_index - 80, 0)
+    if not na(resist)
+        lnRes := line.new(x1, resist, bar_index, resist, color = color.new(C_DN, 45), style = line.style_dotted, width = 2)
+        lbRes := label.new(x1, resist, "Motstånd  " + f_price(resist), style = label.style_label_lower_left, color = color.new(C_DN, 100), textcolor = C_DN, size = size.tiny)
+    if not na(support)
+        lnSup := line.new(x1, support, bar_index, support, color = color.new(C_UP, 45), style = line.style_dotted, width = 2)
+        lbSup := label.new(x1, support, "Stöd  " + f_price(support), style = label.style_label_upper_left, color = color.new(C_UP, 100), textcolor = C_UP, size = size.tiny)
+
+// ─── DASHBOARD ─────────────────────────────────────────────────────────────────
+f_pos(string p) =>
+    switch p
+        "Uppe höger"   => position.top_right
+        "Uppe vänster" => position.top_left
+        "Nere höger"   => position.bottom_right
+        => position.bottom_left
+f_posCheck(string p) =>
+    switch p
+        "Uppe höger"   => position.bottom_right
+        "Uppe vänster" => position.bottom_left
+        "Nere höger"   => position.top_right
+        => position.middle_left
+f_size(string s) =>
+    switch s
+        "Mini"  => size.tiny
+        "Liten" => size.small
+        => size.normal
+
+string tz   = f_size(dashSize)
+var table dash  = table.new(f_pos(dashPos), 5, 7, bgcolor = C_BG, frame_color = C_LINE, frame_width = 1, border_color = C_LINE, border_width = 0)
+var table check = table.new(f_posCheck(dashPos), 3, 9, bgcolor = C_BG, frame_color = C_LINE, frame_width = 1, border_width = 0)
+
+if showDash and barstate.isfirst
+    dash.merge_cells(0, 0, 2, 0)
+    dash.merge_cells(3, 0, 4, 0)
+    dash.merge_cells(0, 5, 4, 5)
+    dash.merge_cells(0, 6, 4, 6)
+
+f_signed(float v, string suffix) => (v > 0 ? "+" : "") + str.tostring(v, "0.0") + suffix
+
+if showDash and barstate.islast
+    bool   bull  = upTrend
+    bool   bear  = dnTrend
+    string trend = bull ? "▲ UPP" : bear ? "▼ NER" : "■ NEUTRAL"
+    color  tCol  = bull ? C_UP : bear ? C_DN : C_MUTE
+
+    dash.cell(0, 0, "3EMA EXPERT", text_color = C_GOLD, text_size = tz, text_halign = text.align_left)
+    dash.cell(3, 0, trend, text_color = tCol, text_size = tz, text_halign = text.align_right)
+
+    array<string> heads = array.from("MÅL", "V / F", "WINRATE", "AVK. R", "AVK. %")
+    for [c, h] in heads
+        dash.cell(c, 1, h, text_color = C_MUTE, text_size = tz, bgcolor = C_ROW, text_halign = c == 0 ? text.align_left : text.align_right)
+
+    for k = 0 to 2
+        int   w   = wins.get(k)
+        int   l   = losses.get(k)
+        float wr  = w + l > 0 ? 100.0 * w / (w + l) : na
+        float r   = sumR.get(k)
+        color rc  = r > 0 ? C_UP : r < 0 ? C_DN : C_MUTE
+        int   row = k + 2
+        dash.cell(0, row, "TP" + str.tostring(k + 1), text_color = C_TXT, text_size = tz, text_halign = text.align_left)
+        dash.cell(1, row, str.tostring(w) + " / " + str.tostring(l), text_color = C_TXT, text_size = tz, text_halign = text.align_right)
+        dash.cell(2, row, na(wr) ? "–" : str.tostring(wr, "0.0") + " %", text_color = C_TXT, text_size = tz, text_halign = text.align_right)
+        dash.cell(3, row, f_signed(r, " R"), text_color = rc, text_size = tz, text_halign = text.align_right)
+        dash.cell(4, row, f_signed(r * riskPct, " %"), text_color = rc, text_size = tz, text_halign = text.align_right)
+
+    // Vad väntar strategin på just nu?
+    string status = "Ingen tydlig trend"
+    if active
+        status := (dir > 0 ? "KÖP öppen" : "SÄLJ öppen") + "  " + f_signed(dir * (close - entry) / risk, " R")
+    else if bull or bear
+        status := not (bull ? slopeUp : slopeDn) ? "Vänta: EMA lång är platt" : not notChop ? "Vänta: choppy marknad" : not (bull ? strUp : strDn) ? "Vänta: struktur saknas" : not noNews ? "Vänta: nyhetstid" : not (bull ? pullL : pullS) ? "Vänta på pullback" : not (bull ? nearL : nearS) ? "Vänta: för långt från EMA" : not (bull ? roomL : roomS) ? "Vänta: för nära S/R" : "Vänta på bekräftande candle"
+    float days = na(firstTime) ? 0.0 : (time - firstTime) / 86400000.0
+    dash.cell(0, 5, status, text_color = active ? C_GOLD : C_TXT, text_size = tz, bgcolor = C_ROW, text_halign = text.align_left)
+    dash.cell(0, 6, str.tostring(nTrades) + " affärer på " + str.tostring(days, "0.0") + " dygn  ·  " + str.tostring(riskPct) + " % risk", text_color = C_MUTE, text_size = tz, text_halign = text.align_left)
+
+f_check(int row, string name, bool okL, bool okS, string sz) =>
+    check.cell(0, row, name, text_color = C_TXT, text_size = sz, text_halign = text.align_left)
+    check.cell(1, row, okL ? "✓" : "✕", text_color = okL ? C_UP : C_MUTE, text_size = sz)
+    check.cell(2, row, okS ? "✓" : "✕", text_color = okS ? C_DN : C_MUTE, text_size = sz)
+
+if showCheck and barstate.islast
+    check.cell(0, 0, "CHECKLISTA", text_color = C_GOLD, text_size = tz, bgcolor = C_ROW, text_halign = text.align_left)
+    check.cell(1, 0, "KÖP", text_color = C_UP, text_size = tz, bgcolor = C_ROW)
+    check.cell(2, 0, "SÄLJ", text_color = C_DN, text_size = tz, bgcolor = C_ROW)
+    f_check(1, "Pris mot EMA lång", close > e3, close < e3, tz)
+    f_check(2, "EMA 8 / 21 / 125 i linje", e1 > e2 and e2 > e3, e1 < e2 and e2 < e3, tz)
+    f_check(3, "Trend, ej platt/choppy", slopeUp and notChop, slopeDn and notChop, tz)
+    f_check(4, "Struktur", hhhl, lhll, tz)
+    f_check(5, "Pullback", pullL, pullS, tz)
+    f_check(6, "Bekräftande candle", confL, confS, tz)
+    f_check(7, "Avstånd EMA och S/R", nearL and roomL, nearS and roomS, tz)
+    f_check(8, "Ingen nyhetstid", noNews, noNews, tz)
+
+// ─── LARM ──────────────────────────────────────────────────────────────────────
+// Skapa ETT larm med villkoret "Any alert() function call" så täcks allt nedan.
+if goL or goS
+    alert((goL ? "KÖP " : "SÄLJ ") + syminfo.ticker + " " + timeframe.period + " | Entry " + f_price(entry) + " | SL " + f_price(sl) + " | TP1 " + f_price(entry + dir * tp1R * risk) + " | TP2 " + f_price(entry + dir * tp2R * risk) + " | TP3 " + f_price(entry + dir * tp3R * risk), alert.freq_once_per_bar_close)
+if evTP > 0
+    alert("TP" + str.tostring(evTP) + " träffad · " + syminfo.ticker + " " + timeframe.period, alert.freq_once_per_bar_close)
+if evSL
+    alert("SL träffad · " + syminfo.ticker + " " + timeframe.period, alert.freq_once_per_bar_close)
